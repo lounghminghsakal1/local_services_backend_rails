@@ -16,7 +16,7 @@ class Api::V1::Admin::BookingsController < ApplicationController
   def index
     # includes(...) loads every association the serializer touches in a handful of queries
     # instead of several extra queries per booking; order makes the list order stable.
-    all_bookings = Booking.includes({ customer: :user }, { partner: :user }, :address, :service_category)
+    all_bookings = Booking.includes({ customer: :user }, { partner: :user }, { preferred_partner: :user }, :address, :service_category)
                           .where(status: "pending_admin_review")
                           .order(:scheduled_at, :id)
     all_bookings_serialized_array = all_bookings.map do |booking|

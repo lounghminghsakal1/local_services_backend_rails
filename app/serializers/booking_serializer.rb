@@ -18,6 +18,7 @@ class BookingSerializer
         country: @booking.address.country
       },
       partner: serialize_partner,
+      preferred_partner: serialize_preferred_partner,
       scheduled_at: @booking.scheduled_at,
       duration_mins: @booking.duration_mins,
       description: @booking.description
@@ -25,6 +26,12 @@ class BookingSerializer
   end
 
   private
+
+  # The professional the customer asked for ("book again"); nil for a normal booking
+  def serialize_preferred_partner
+    return nil unless @booking.preferred_partner
+    { id: @booking.preferred_partner.id, partner_name: @booking.preferred_partner.user.name }
+  end
 
   def serialize_partner
     return nil unless @booking.partner

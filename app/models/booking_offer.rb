@@ -14,7 +14,8 @@ class BookingOffer < ApplicationRecord
 
   enum :source, {
     manual: "manual",
-    broadcast: "broadcast"
+    broadcast: "broadcast",
+    preferred: "preferred"
   }
 
   INITIAL_BOOKING_OFFER_RADIUS_KM = 10

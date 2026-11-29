@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local Services API - Swagger UI</title>
+  <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5.17.14/swagger-ui.css">
+  <style>
+    body { margin: 0; background: #fafafa; }
+  </style>
+</head>
+<body>
+  <div id="swagger-ui"></div>
+
+  <script src="https://unpkg.com/swagger-ui-dist@5.17.14/swagger-ui-bundle.js"></script>
+  <script>
+    // Logging in or signing up on this page stores the returned token in the matching "Authorize"
+    // entry (customerAuth / partnerAuth / adminAuth), so you can be logged in as all three roles at once.
+    function rememberToken(response) {
+      try {
+        var match = new URL(response.url).pathname.match(/^\/api\/v1\/(customer|partner|admin)\/(login|signup)$/);
+        if (!match || !response.ok) return;
+
+        var token = JSON.parse(response.text).data.token;
+        var name = match[1] + "Auth";
+        var authActions = window.ui.getSystem().authActions;
+        var authorize = authActions.authorizeWithPersistOption || authActions.authorize;
+
+        authorize({
+          [name]: { name: name, schema: { type: "http", scheme: "bearer", bearerFormat: "JWT" }, value: token }
+        });
+      } catch (error) {
+        // Never break a request because of this convenience: use the Authorize button instead.
+        console.warn("Could not store the token automatically; use the Authorize button.", error);
+      }
+    }
+
+    window.ui = SwaggerUIBundle({
+      url: "/swagger/openapi.yaml",
+      dom_id: "#swagger-ui",
+      deepLinking: true,
+      persistAuthorization: true,
+      displayRequestDuration: true,
+      tryItOutEnabled: true,
+      docExpansion: "list",
+      presets: [SwaggerUIBundle.presets.apis],
+      layout: "BaseLayout",
+      responseInterceptor: function (response) {
+        rememberToken(response);
+        return response;
+      }
+    });
+  </script>
+</body>
+</html>

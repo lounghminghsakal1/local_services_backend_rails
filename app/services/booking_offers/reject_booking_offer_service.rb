@@ -17,6 +17,10 @@ module BookingOffers
           raise AppError.new("Booking must be at awaiting partner response status, but its already #{booking.status}", status: :unprocessable_entity)
         end
 
+        if booking.assignment_mode == "preferred" && booking.status != "awaiting_partner_response"
+          raise AppError.new("Booking must be at awaiting partner response status, but its already #{booking.status}", status: :unprocessable_entity)
+        end
+
         if booking.assignment_mode == "broadcast" && booking.status != "searching_partner"
           raise AppError.new("Booking must be at searching_partner status, but its already #{booking.status}", status: :unprocessable_entity)
         end
@@ -27,7 +31,10 @@ module BookingOffers
 
         # update booking offer
         @booking_offer.update!(response: "rejected", responded_at: Time.now)
-        if booking.assignment_mode == "broadcast"
+        if booking.assignment_mode == "preferred"
+          # The one partner the customer wanted said no: tell the customer, who picks another partner or cancels.
+          Bookings::PreferredPartnerUnavailableService.new(booking: booking).call
+        elsif booking.assignment_mode == "broadcast"
           # Broadcast: when the whole round has been answered there is no reason to wait for its timer.
           # The service closes the round and moves on (20 km round / ask the customer / partner_not_available).
           round = @booking_offer.booking_search_round

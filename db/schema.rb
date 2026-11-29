@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_11_27_100000) do
+ActiveRecord::Schema[8.1].define(version: 2026_11_29_090000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
 
@@ -97,9 +97,11 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_27_100000) do
     t.datetime "extended_search_deadline_at"
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.bigint "preferred_partner_id"
     t.index ["address_id"], name: "index_bookings_on_address_id"
     t.index ["customer_id"], name: "index_bookings_on_customer_id"
     t.index ["partner_id"], name: "index_bookings_on_partner_id"
+    t.index ["preferred_partner_id"], name: "index_bookings_on_preferred_partner_id"
     t.index ["service_category_id"], name: "index_bookings_on_service_category_id"
   end
 
@@ -167,6 +169,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_27_100000) do
   add_foreign_key "bookings", "addresses"
   add_foreign_key "bookings", "customers"
   add_foreign_key "bookings", "partners"
+  add_foreign_key "bookings", "partners", column: "preferred_partner_id"
   add_foreign_key "bookings", "service_categories"
   add_foreign_key "customers", "users"
   add_foreign_key "partner_services", "partners"

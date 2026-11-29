@@ -1,8 +1,8 @@
-# Expires a MANUAL-assign booking offer once its expires_at has passed.
+# Expires a MANUAL-assign or PREFERRED-partner booking offer once its expires_at has passed.
 # Broadcast offers are not handled here: they expire together with their search round
 # (see BookingSearchRoundExpirationJob).
 #
-# Scheduled by: Bookings::HandleBookingManualAssignService, one job per offer,
+# Scheduled by: Bookings::HandleBookingManualAssignService and Bookings::CreateBookingService, one job per offer,
 #               with wait_until: offer.expires_at
 class BookingOfferExpirationJob < ApplicationJob
   queue_as :default
@@ -10,7 +10,7 @@ class BookingOfferExpirationJob < ApplicationJob
   def perform(booking_offer_id)
     offer = BookingOffer.find_by(id: booking_offer_id)
     return unless offer
-    return unless offer.manual? # broadcast offers expire with their round
+    return if offer.broadcast? # broadcast offers expire with their round
 
     # Woke up before the deadline (clock skew): re-arm instead of silently dropping the alarm.
     if offer.expires_at > Time.current
@@ -27,8 +27,11 @@ class BookingOfferExpirationJob < ApplicationJob
 
       offer.update!(response: "expired", responded_at: Time.current)
 
-      # Every partner ignored the offer: give the booking back to the admin.
-      if booking.awaiting_partner_response? && booking.booking_offers.pending.none?
+      if offer.preferred?
+        # The partner the customer asked for did not answer: the customer decides what happens next.
+        Bookings::PreferredPartnerUnavailableService.new(booking: booking).call
+      elsif booking.awaiting_partner_response? && booking.booking_offers.pending.none?
+        # Every partner ignored the offer: give the booking back to the admin.
         booking.update!(status: "pending_admin_review")
       end
     end

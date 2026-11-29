@@ -10,6 +10,7 @@ class Api::V1::Customer::BookingsController < ApplicationController
     bookings = current_customer.bookings.includes(
       { customer: :user },
       { partner: :user },
+      { preferred_partner: :user },
       :address,
       :service_category,
     )
@@ -21,7 +22,7 @@ class Api::V1::Customer::BookingsController < ApplicationController
 
   def show
     # Scoped to current_customer: someone else's booking id gives 404, same as an id that does not exist
-    booking = current_customer.bookings.includes({ customer: :user }, { partner: :user }, :address, :service_category).find(params[:id])
+    booking = current_customer.bookings.includes({ customer: :user }, { partner: :user }, { preferred_partner: :user }, :address, :service_category).find(params[:id])
     render_success(data: BookingSerializer.new(booking).as_json, message: "Booking fetched successfully")
   end
 
@@ -36,10 +37,17 @@ class Api::V1::Customer::BookingsController < ApplicationController
     render_success(data: BookingSerializer.new(decided_booking).as_json, message: "Decision saved")
   end
 
+  # Customer's answer when the professional they asked for is not available: { decision: "other_partner"|"cancel" }
+  def preferred_partner_decision
+    booking = current_customer.bookings.find(params[:id])
+    decided_booking = Bookings::HandlePreferredPartnerDecisionService.new(booking: booking, decision: params.require(:decision)).call
+    render_success(data: BookingSerializer.new(decided_booking).as_json, message: "Decision saved")
+  end
+
   private
 
   def booking_params
-    params.require("booking").permit("service_category_id", "address_id", "scheduled_at", "duration_mins", "description")
+    params.require("booking").permit("service_category_id", "address_id", "scheduled_at", "duration_mins", "description", "preferred_partner_id")
   end
 end
 

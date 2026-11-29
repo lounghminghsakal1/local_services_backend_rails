@@ -155,6 +155,23 @@ ActiveRecord::Base.transaction do
       partner_service.save!
     end
   end
+
+  # 5. History for the "book the same professional again" feature: Sakal already had a plumber job done by
+  #    Leo and by Ravi, so both show up in GET /customer/previous_partners.
+  sakal = Customer.joins(:user).find_by!(users: { email: "sakal@example.com" })
+  sakal_address = Address.find_by!(user: sakal.user, is_default: true)
+  plumber = categories.fetch(:plumber)
+  %w[Leo Ravi].each_with_index do |partner_name, index|
+    partner = Partner.joins(:user).find_by!(users: { email: "#{partner_name.downcase}@example.com" })
+    Booking.find_or_create_by!(customer: sakal, partner: partner, description: "Seed: completed plumber job") do |booking|
+      booking.service_category = plumber
+      booking.address = sakal_address
+      booking.scheduled_at = (30 + index).days.ago
+      booking.duration_mins = 60
+      booking.status = "completed"
+      booking.assignment_mode = "manual"
+    end
+  end
 end
 
 puts <<~SUMMARY

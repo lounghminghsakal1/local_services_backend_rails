@@ -34,7 +34,7 @@ module BookingOffers
         end
 
         # check booking is not assigned yet or not
-        if booking.assignment_mode == "manual" && booking.status != "awaiting_partner_response"
+        if %w[manual preferred].include?(booking.assignment_mode) && booking.status != "awaiting_partner_response"
           raise AppError.new("Booking status should be awaiting_partner_response but its already in #{booking.status}", status: :unprocessable_entity)
         end
 

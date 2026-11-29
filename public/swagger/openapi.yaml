@@ -1,0 +1,1652 @@
+openapi: 3.0.3
+
+info:
+  title: Local Services Marketplace API
+  version: 1.0.0
+  description: |
+    Backend API for the on-demand home-services marketplace (customers, partners, admins).
+
+    ## Quick start
+
+    1. Make sure the app is running (`bin/rails server`), **Redis is running**, and (for the timers) a Sidekiq worker is running
+       (`bundle exec sidekiq`). Broadcast, manual assign and the customer decision all schedule background jobs; without Redis
+       those calls fail with a 500, without a Sidekiq worker the 10-minute expiry timers never fire.
+    2. Log in with one of the **seeded accounts** (run `bin/rails db:seed` if you have not):
+
+       | Role | Email | Password | Endpoint |
+       |---|---|---|---|
+       | Customer | `sakal@example.com` | `Sakal@123` | `POST /api/v1/customer/login` |
+       | Partner | `leo@example.com` | `Leo@123` | `POST /api/v1/partner/login` |
+       | Admin | `mingh@example.com` | `Mingh@123` | `POST /api/v1/admin/login` |
+
+       Every seeded account follows the pattern `<name>@example.com` / `<Name>@123` (50 partners, 10 customers, 2 admins).
+       Leo offers all 5 services; the other partners offer 2 each.
+    3. **Authorization is automatic**: when a login or signup request succeeds on this page, the returned token is stored in
+       the matching **Authorize** entry (`customerAuth`, `partnerAuth` or `adminAuth`), so you can stay logged in as all
+       three roles at once. If that does not work in your browser, copy `data.token` from the response, click **Authorize**
+       and paste it into the right entry (paste the token only, without the word `Bearer`).
+       Tokens last **24 hours**; after that you get `401 Token has expired` and must log in again.
+
+    ## Suggested end-to-end flow
+
+    1. **Customer login** (Sakal) → **Create booking** (`address_id` 1, `service_category_id` 4 = plumber).
+    2. **Admin login** (Mingh) → **Admin: pending bookings** → either
+       **Broadcast** (searches partners within 10 km, then 20 km) or **Manual assign** (`partner_ids` `[1, 2]`).
+    3. **Partner login** (Leo) → **List my offers** → **Accept offer** → **Start job** → **Complete job**.
+    4. **Customer: get booking** to watch the status change
+       (`pending_admin_review` → `searching_partner` / `awaiting_partner_response` → `confirmed` → `in_progress` → `completed`).
+
+    **Ids in the examples** come from a freshly seeded database (Sakal's address = 1, categories 1-5 = cook, maid,
+    electrician, plumber, painter, Leo = partner 1, Ravi = partner 2). After a `db:reset` they are the same; otherwise read
+    the real ids from the API responses.
+
+    **Timers** (search rounds 10 + 10 minutes, customer decision window 30 minutes) can be shortened for testing by starting
+    the server and Sidekiq with `SEARCH_ROUND_MINUTES=1`.
+
+    ## Response format
+
+    Every response has the same envelope.
+
+    ```json
+    { "status": "success", "data": { }, "errors": null, "message": "..." }
+    { "status": "failure", "data": null, "errors": "text or list of texts", "message": "..." }
+    ```
+
+    | HTTP | Meaning |
+    |---|---|
+    | 401 | No token, malformed token, expired token, or wrong email/password at login |
+    | 403 | Logged in, but with the wrong kind of account for this endpoint, or not allowed to touch this record |
+    | 404 | Record not found, **or it belongs to someone else** (you cannot see other users' bookings or offers) |
+    | 422 | Validation failed, or the action is not allowed in the record's current state |
+
+servers:
+  - url: /
+    description: The server that serves this page
+
+tags:
+  - name: Customer - Auth
+    description: Customers can sign up and log in.
+  - name: Partner - Auth
+    description: Service partners (providers) can sign up and log in.
+  - name: Admin - Auth
+    description: Admins can only log in. There is no admin signup; admins are created in the seeds or the Rails console.
+  - name: Customer - Bookings
+    description: A customer's own bookings. The customer is taken from the token; never send a customer id.
+  - name: Admin - Bookings
+    description: Admin review and assignment of bookings.
+  - name: Partner - Offers
+    description: A partner's own booking offers. The partner is taken from the token; never send a partner id.
+  - name: Health
+    description: Liveness check.
+
+paths:
+  # ---------------------------------------------------------------------------
+  # Auth
+  # ---------------------------------------------------------------------------
+  /api/v1/customer/signup:
+    post:
+      tags: [Customer - Auth]
+      operationId: customerSignup
+      summary: Customer sign up
+      description: |
+        Creates the account and its customer profile, and logs the customer in (returns a token).
+        The role cannot be chosen by the client: this endpoint always creates a **customer**.
+        Passwords need at least 8 characters. Emails are case-insensitive and must be unique.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CustomerSignupRequest'
+            example:
+              name: Asha Verma
+              email: asha@example.com
+              password: Asha@12345
+              password_confirmation: Asha@12345
+      responses:
+        '201':
+          description: Customer created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomerSessionResponse'
+              example:
+                status: success
+                data:
+                  token: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxNCIsInJvbGUiOiJjdXN0b21lciIsImlhdCI6MTc2NDIzNDAwMCwiZXhwIjoxNzY0MzIwNDAwfQ.signature
+                  token_type: Bearer
+                  user:
+                    id: 14
+                    name: Asha Verma
+                    email: asha@example.com
+                    role: customer
+                  customer_id: 11
+                errors: null
+                message: Customer registered successfully
+        '422':
+          $ref: '#/components/responses/SignupInvalid'
+
+  /api/v1/customer/login:
+    post:
+      tags: [Customer - Auth]
+      operationId: customerLogin
+      summary: Customer login
+      description: |
+        Returns a JWT. Use it as `Authorization: Bearer <token>` (this page does it for you).
+        A partner or admin account cannot log in here (401), and a wrong email looks exactly like a wrong password.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+            example:
+              email: sakal@example.com
+              password: Sakal@123
+      responses:
+        '200':
+          description: Logged in
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CustomerSessionResponse'
+              example:
+                status: success
+                data:
+                  token: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIzIiwicm9sZSI6ImN1c3RvbWVyIn0.signature
+                  token_type: Bearer
+                  user:
+                    id: 3
+                    name: Sakal
+                    email: sakal@example.com
+                    role: customer
+                  customer_id: 1
+                errors: null
+                message: Logged in successfully
+        '401':
+          $ref: '#/components/responses/InvalidCredentials'
+
+  /api/v1/partner/signup:
+    post:
+      tags: [Partner - Auth]
+      operationId: partnerSignup
+      summary: Partner sign up
+      description: |
+        Creates the account and its partner profile, and logs the partner in (returns a token).
+        A partner must give a starting location (`current_lat`, `current_long`). New partners start as **active**, so they can
+        receive offers once they have services (partner services are not creatable through the API yet; the seeds add them).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PartnerSignupRequest'
+            example:
+              name: Ramu Yadav
+              email: ramu@example.com
+              password: Ramu@12345
+              password_confirmation: Ramu@12345
+              current_lat: 17.4126
+              current_long: 78.4482
+      responses:
+        '201':
+          description: Partner created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerSessionResponse'
+              example:
+                status: success
+                data:
+                  token: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiI2NSIsInJvbGUiOiJwYXJ0bmVyIn0.signature
+                  token_type: Bearer
+                  user:
+                    id: 65
+                    name: Ramu Yadav
+                    email: ramu@example.com
+                    role: partner
+                  partner_id: 51
+                errors: null
+                message: Partner registered successfully
+        '422':
+          $ref: '#/components/responses/SignupInvalid'
+
+  /api/v1/partner/login:
+    post:
+      tags: [Partner - Auth]
+      operationId: partnerLogin
+      summary: Partner login
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+            example:
+              email: leo@example.com
+              password: Leo@123
+      responses:
+        '200':
+          description: Logged in
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerSessionResponse'
+              example:
+                status: success
+                data:
+                  token: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMyIsInJvbGUiOiJwYXJ0bmVyIn0.signature
+                  token_type: Bearer
+                  user:
+                    id: 13
+                    name: Leo
+                    email: leo@example.com
+                    role: partner
+                  partner_id: 1
+                errors: null
+                message: Logged in successfully
+        '401':
+          $ref: '#/components/responses/InvalidCredentials'
+
+  /api/v1/admin/login:
+    post:
+      tags: [Admin - Auth]
+      operationId: adminLogin
+      summary: Admin login
+      description: Admins cannot sign up through the API. There is no `/admin/signup` route (it returns 404).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+            example:
+              email: mingh@example.com
+              password: Mingh@123
+      responses:
+        '200':
+          description: Logged in
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminSessionResponse'
+              example:
+                status: success
+                data:
+                  token: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIiwicm9sZSI6ImFkbWluIn0.signature
+                  token_type: Bearer
+                  user:
+                    id: 1
+                    name: Mingh
+                    email: mingh@example.com
+                    role: admin
+                  admin_id: 1
+                errors: null
+                message: Logged in successfully
+        '401':
+          $ref: '#/components/responses/InvalidCredentials'
+
+  # ---------------------------------------------------------------------------
+  # Customer bookings
+  # ---------------------------------------------------------------------------
+  /api/v1/customer/bookings:
+    post:
+      tags: [Customer - Bookings]
+      operationId: customerCreateBooking
+      summary: Create a booking
+      description: |
+        Creates a booking for the logged-in customer with status `pending_admin_review`.
+        The `address_id` must be one of **your own** addresses (someone else's address gives 404).
+        There is no address API yet; the seeded customers each have one default address.
+        Valid `service_category_id` values: 1 cook, 2 maid, 3 electrician, 4 plumber, 5 painter (in a freshly seeded database).
+
+        **Book the same professional again:** add `preferred_partner_id` (get the ids from
+        `GET /api/v1/customer/previous_partners`). Only a professional who already **completed** a booking for you can be
+        chosen, and they must be active, offer that service and not be busy. The booking then skips the admin: it gets
+        status `awaiting_partner_response` and `preferred_partner` is filled. The partner has **30 minutes** to accept
+        (set `PREFERRED_OFFER_MINUTES=1` to test faster).
+
+        * Partner **accepts** -> `confirmed`.
+        * Partner **rejects** or does not answer in 30 minutes -> `preferred_partner_unavailable`. The customer has
+          30 minutes to call `POST /api/v1/customer/bookings/{id}/preferred_partner_decision` with `other_partner`
+          (normal flow: back to `pending_admin_review`) or `cancel` (`cancelled`). No answer -> `expired`.
+      security:
+        - customerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBookingRequest'
+            examples:
+              normal:
+                summary: Normal booking (goes to the admin)
+                value:
+                  booking:
+                    service_category_id: 4
+                    address_id: 1
+                    scheduled_at: '2026-12-05T10:00:00+05:30'
+                    duration_mins: 60
+                    description: Kitchen sink is leaking
+              bookAgain:
+                summary: 'Book Leo again (seeded - Leo completed a plumber job for Sakal)'
+                value:
+                  booking:
+                    service_category_id: 4
+                    address_id: 1
+                    scheduled_at: '2026-12-05T10:00:00+05:30'
+                    duration_mins: 60
+                    description: Same leak again
+                    preferred_partner_id: 1
+      responses:
+        '201':
+          description: Booking created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingResponse'
+              example:
+                status: success
+                data:
+                  id: 1
+                  status: pending_admin_review
+                  service: plumber
+                  customer_name: Sakal
+                  address:
+                    address_line: Flat 101, Banjara Hills
+                    door_no: '100'
+                    street: Banjara Hills Main Road
+                    city: Hyderabad
+                    state: Telangana
+                    country: India
+                  partner: null
+                  preferred_partner: null
+                  scheduled_at: '2026-12-05T04:30:00.000Z'
+                  duration_mins: 60
+                  description: Kitchen sink is leaking
+                errors: null
+                message: Booking created successfully
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: |
+            Validation failed (missing `booking` object, missing or invalid `scheduled_at`, `duration_mins` not greater than 0).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Failure'
+              examples:
+                invalidFields:
+                  summary: Invalid fields
+                  value:
+                    status: failure
+                    data: null
+                    errors:
+                      - Duration mins must be greater than 0
+                    message: Invalid request
+                missingBooking:
+                  summary: "`booking` object missing"
+                  value:
+                    status: failure
+                    data: null
+                    errors: 'param is missing or the value is empty or invalid: booking'
+                    message: Missing params
+    get:
+      tags: [Customer - Bookings]
+      operationId: customerListBookings
+      summary: List my bookings
+      description: Only the logged-in customer's bookings. Other customers' bookings never appear.
+      security:
+        - customerAuth: []
+      responses:
+        '200':
+          description: The customer's bookings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingListResponse'
+              example:
+                status: success
+                data:
+                  - id: 1
+                    status: confirmed
+                    service: plumber
+                    customer_name: Sakal
+                    address:
+                      address_line: Flat 101, Banjara Hills
+                      door_no: '100'
+                      street: Banjara Hills Main Road
+                      city: Hyderabad
+                      state: Telangana
+                      country: India
+                    partner:
+                      id: 1
+                      partner_name: Leo
+                      partner_current_lat: '17.4126'
+                      partner_current_long: '78.4482'
+                    scheduled_at: '2026-12-05T04:30:00.000Z'
+                    duration_mins: 60
+                    description: Kitchen sink is leaking
+                errors: null
+                message: All bookings fetched successfully
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/v1/customer/bookings/{id}:
+    get:
+      tags: [Customer - Bookings]
+      operationId: customerGetBooking
+      summary: Get one of my bookings
+      description: Someone else's booking id gives 404, exactly like an id that does not exist.
+      security:
+        - customerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BookingId'
+      responses:
+        '200':
+          description: The booking
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/customer/bookings/{id}/search_decision:
+    post:
+      tags: [Customer - Bookings]
+      operationId: customerSearchDecision
+      summary: Answer "no professional found"
+      description: |
+        When the 10 km and 20 km searches find nobody, the booking moves to `awaiting_customer_decision` and the customer has
+        **30 minutes** to answer:
+
+        * `cancel` - the booking becomes `cancelled`.
+        * `wait` - a one-time search up to 50 km starts and runs for `wait_minutes` (10 to 120). If nobody accepts by then the
+          booking becomes `partner_not_available`.
+
+        Not answering within 30 minutes makes the booking `expired`.
+
+        To try this without waiting, make a booking, broadcast it as admin with no partner nearby (or set the booking's
+        status to `awaiting_customer_decision` with `customer_search_decision` `pending` and a future
+        `customer_search_deadline_at` in the Rails console).
+      security:
+        - customerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BookingId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SearchDecisionRequest'
+            examples:
+              wait:
+                summary: Keep searching for 60 minutes
+                value:
+                  decision: wait
+                  wait_minutes: 60
+              cancel:
+                summary: Cancel the booking
+                value:
+                  decision: cancel
+      responses:
+        '200':
+          description: Decision saved. The booking is returned with its new status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: |
+            Not valid: `decision` missing or not `wait`/`cancel`, `wait_minutes` outside 10-120, the booking is not
+            awaiting a decision, or the 30-minute window is over.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Failure'
+              examples:
+                wrongState:
+                  value:
+                    status: failure
+                    data: null
+                    errors: 'Booking is not waiting for a decision (status: pending_admin_review)'
+                    message: App error
+                badMinutes:
+                  value:
+                    status: failure
+                    data: null
+                    errors: wait_minutes must be between 10 and 120
+                    message: App error
+
+  /api/v1/customer/previous_partners:
+    get:
+      tags: [Customer - Bookings]
+      operationId: customerPreviousPartners
+      summary: Professionals I can book again
+      description: |
+        Everyone who **completed** a booking for the logged-in customer. Use an `id` as `preferred_partner_id` when creating a
+        booking. Optional `service_category_id` keeps only partners who offer that service.
+
+        Seeded: Sakal has completed plumber jobs with Leo (id 1) and Ravi (id 2).
+      security:
+        - customerAuth: []
+      parameters:
+        - name: service_category_id
+          in: query
+          required: false
+          schema:
+            type: integer
+          example: 4
+      responses:
+        '200':
+          description: The list (can be empty)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, data, errors, message]
+                properties:
+                  status:
+                    type: string
+                    enum: [success]
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: integer
+                        partner_name:
+                          type: string
+                        available_now:
+                          type: boolean
+                          description: Active and not busy with another booking.
+                        completed_bookings:
+                          type: integer
+                        services:
+                          type: array
+                          items:
+                            type: object
+                            properties:
+                              service_category_id:
+                                type: integer
+                              service:
+                                type: string
+                  errors:
+                    nullable: true
+                  message:
+                    type: string
+              example:
+                status: success
+                data:
+                  - id: 1
+                    partner_name: Leo
+                    available_now: true
+                    completed_bookings: 1
+                    services:
+                      - { service_category_id: 1, service: cook }
+                      - { service_category_id: 4, service: plumber }
+                errors: null
+                message: Previously booked partners fetched successfully
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/v1/customer/bookings/{id}/preferred_partner_decision:
+    post:
+      tags: [Customer - Bookings]
+      operationId: customerPreferredPartnerDecision
+      summary: Answer "your professional is not available"
+      description: |
+        When the professional the customer asked for rejects the offer or does not answer within 30 minutes, the booking becomes
+        `preferred_partner_unavailable` and the customer has **30 minutes** to choose:
+
+        * `other_partner` - normal flow: the booking goes back to `pending_admin_review` and the admin assigns or broadcasts it.
+          The partner who already said no (or ignored it) is not offered it again by a broadcast.
+        * `cancel` - the booking becomes `cancelled`.
+
+        Not answering within 30 minutes makes the booking `expired`.
+      security:
+        - customerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BookingId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PreferredPartnerDecisionRequest'
+            examples:
+              otherPartner:
+                summary: Go with any other partner
+                value:
+                  decision: other_partner
+              cancel:
+                summary: Cancel the booking
+                value:
+                  decision: cancel
+      responses:
+        '200':
+          description: Decision saved. The booking is returned with its new status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: |
+            `decision` missing or not `other_partner`/`cancel`, the booking is not in `preferred_partner_unavailable`, or the
+            30-minute window is over.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Failure'
+              example:
+                status: failure
+                data: null
+                errors: 'Booking is not waiting for this decision (status: awaiting_partner_response)'
+                message: App error
+
+  # ---------------------------------------------------------------------------
+  # Admin bookings
+  # ---------------------------------------------------------------------------
+  /api/v1/admin/bookings:
+    get:
+      tags: [Admin - Bookings]
+      operationId: adminListBookings
+      summary: Bookings waiting for admin review
+      description: Lists bookings with status `pending_admin_review`, soonest `scheduled_at` first.
+      security:
+        - adminAuth: []
+      responses:
+        '200':
+          description: Pending bookings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingListResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/v1/admin/bookings/{id}:
+    get:
+      tags: [Admin - Bookings]
+      operationId: adminGetBooking
+      summary: Get any booking
+      security:
+        - adminAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BookingId'
+      responses:
+        '200':
+          description: The booking
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/admin/bookings/{id}/manual_assign:
+    post:
+      tags: [Admin - Bookings]
+      operationId: adminManualAssign
+      summary: Manually offer a booking to chosen partners
+      description: |
+        Sends an offer to each listed partner. Every offer expires after **10 minutes**.
+        The booking becomes `awaiting_partner_response`. If every partner rejects or lets the offer expire, it goes back to
+        `pending_admin_review`.
+
+        The booking must be `pending_admin_review`. Each partner must exist, be **active**, offer the booking's service
+        (active partner service) and not be currently working. Seeded partners offering plumbing (category 4): Leo (1), Ravi (2).
+      security:
+        - adminAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BookingId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ManualAssignRequest'
+            example:
+              partner_ids:
+                - 1
+                - 2
+      responses:
+        '200':
+          description: Offers sent. The booking is returned with status `awaiting_partner_response`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: |
+            Not allowed: booking not `pending_admin_review`, no `partner_ids`, unknown partner id, inactive partner,
+            partner does not offer this service, or partner is currently working.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Failure'
+              examples:
+                wrongStatus:
+                  value:
+                    status: failure
+                    data: null
+                    errors: Booking which is in pending admin review status only can be assigned, currently the booking is confirmed
+                    message: App error
+                cannotProvide:
+                  value:
+                    status: failure
+                    data: null
+                    errors: This partner Suresh cannot provide this service that the booking requires
+                    message: App error
+
+  /api/v1/admin/bookings/{id}/broadcast:
+    post:
+      tags: [Admin - Bookings]
+      operationId: adminBroadcast
+      summary: Broadcast a booking to nearby partners
+      description: |
+        Starts the automatic search. **No request body.**
+
+        1. **Round 1** - offers go to every active, free partner who offers the service within **10 km** of the booking's
+           address. The round (and each offer) lasts **10 minutes**. The booking becomes `searching_partner`.
+        2. If nobody accepts, **round 2** searches **20 km**, only offering partners who have not been offered this booking yet.
+        3. If still nobody accepts, the customer is asked to decide (see *Answer "no professional found"*).
+
+        Fails with 422 (and changes nothing) if no partner is eligible within 10 km.
+      security:
+        - adminAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BookingId'
+      responses:
+        '200':
+          description: Round 1 started. The booking is returned with status `searching_partner`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: The booking is not `pending_admin_review`, or no eligible partner was found within 10 km.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Failure'
+              examples:
+                noPartner:
+                  value:
+                    status: failure
+                    data: null
+                    errors: No eligible partner found within 10 km
+                    message: App error
+                wrongStatus:
+                  value:
+                    status: failure
+                    data: null
+                    errors: Booking must be at status of pending admin review, but its searching_partner
+                    message: App error
+
+  # ---------------------------------------------------------------------------
+  # Partner offers
+  # ---------------------------------------------------------------------------
+  /api/v1/partner/booking_offers:
+    get:
+      tags: [Partner - Offers]
+      operationId: partnerListOffers
+      summary: List my offers
+      description: |
+        The logged-in partner's offers, newest first. The customer's name and full address are **only included for offers
+        you have accepted**; before that you only see the service, time, duration, description and city.
+      security:
+        - partnerAuth: []
+      parameters:
+        - name: response
+          in: query
+          required: false
+          description: Only offers with this response.
+          schema:
+            type: string
+            enum: [pending, accepted, rejected, expired, closed]
+          example: pending
+      responses:
+        '200':
+          description: The partner's offers
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingOfferListResponse'
+              example:
+                status: success
+                data:
+                  - id: 1
+                    booking_id: 1
+                    partner:
+                      id: 1
+                      partner_name: Leo
+                      current_lat: '17.4126'
+                      current_long: '78.4482'
+                    response: pending
+                    assigned_by: Mingh
+                    source: manual
+                    offered_at: '2026-11-27T10:00:00.000Z'
+                    expires_at: '2026-11-27T10:10:00.000Z'
+                    search_radius_km: null
+                    responded_at: null
+                    booking:
+                      id: 1
+                      status: awaiting_partner_response
+                      service: plumber
+                      scheduled_at: '2026-12-05T04:30:00.000Z'
+                      duration_mins: 60
+                      description: Kitchen sink is leaking
+                      city: Hyderabad
+                errors: null
+                message: Booking offers fetched successfully
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          description: '`response` is not one of pending, accepted, rejected, expired, closed.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Failure'
+              example:
+                status: failure
+                data: null
+                errors: 'response must be one of: pending, accepted, rejected, expired, closed'
+                message: App error
+
+  /api/v1/partner/booking_offers/{id}:
+    get:
+      tags: [Partner - Offers]
+      operationId: partnerGetOffer
+      summary: Get one of my offers
+      description: Another partner's offer id gives 404.
+      security:
+        - partnerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OfferId'
+      responses:
+        '200':
+          description: The offer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingOfferResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/partner/booking_offers/{id}/accept:
+    post:
+      tags: [Partner - Offers]
+      operationId: partnerAcceptOffer
+      summary: Accept an offer
+      description: |
+        **No request body.** The first partner to accept gets the job: the booking becomes `confirmed` and is assigned to
+        you, you are marked as working, and every other pending offer for the booking is closed.
+
+        Rejected with 422 if the offer has expired, is no longer pending, the booking is not in the right state
+        (`awaiting_partner_response` for manual offers, `searching_partner` for broadcast offers), you are already working,
+        or you do not offer this service.
+      security:
+        - partnerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OfferId'
+      responses:
+        '200':
+          description: "Offer accepted. The offer is returned with `response: accepted` and the customer's details."
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingOfferResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: Not allowed in the current state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Failure'
+              examples:
+                expired:
+                  value:
+                    status: failure
+                    data: null
+                    errors: Booking offer already expired
+                    message: App error
+                alreadyTaken:
+                  summary: Another partner already got the job
+                  value:
+                    status: failure
+                    data: null
+                    errors: Booking status should be awaiting_partner_response but its already in confirmed
+                    message: App error
+                alreadyAnswered:
+                  summary: You already answered this offer and the booking is still open
+                  value:
+                    status: failure
+                    data: null
+                    errors: Booking offer must be at pending status, but its already rejected
+                    message: App error
+
+  /api/v1/partner/booking_offers/{id}/reject:
+    post:
+      tags: [Partner - Offers]
+      operationId: partnerRejectOffer
+      summary: Reject an offer
+      description: |
+        **No request body.** Marks your offer `rejected`. In a broadcast search, when every offer of the round has been
+        answered the round ends immediately and the search moves on (20 km round, or the customer decision). For a manual
+        assignment, when no offers remain pending the booking returns to `pending_admin_review`.
+      security:
+        - partnerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OfferId'
+      responses:
+        '200':
+          description: Offer rejected
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingOfferResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: The booking is no longer being offered, or you already answered this offer.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Failure'
+              examples:
+                bookingMovedOn:
+                  summary: Someone else got the job (broadcast offers say searching_partner instead)
+                  value:
+                    status: failure
+                    data: null
+                    errors: Booking must be at awaiting partner response status, but its already confirmed
+                    message: App error
+                alreadyAnswered:
+                  summary: You already answered this offer and the booking is still open
+                  value:
+                    status: failure
+                    data: null
+                    errors: Booking offer must be at pending status, but its already rejected
+                    message: App error
+
+  /api/v1/partner/booking_offers/{id}/in_progress:
+    post:
+      tags: [Partner - Offers]
+      operationId: partnerStartJob
+      summary: Start the job
+      description: |
+        **No request body.** Moves your `confirmed` booking to `in_progress`. Use the id of the offer you accepted.
+      security:
+        - partnerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OfferId'
+      responses:
+        '200':
+          description: Job started. The booking is returned with status `in_progress`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: The offer was not accepted, or the booking is not `confirmed`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Failure'
+              example:
+                status: failure
+                data: null
+                errors: Booking offer is not in accepted status
+                message: App error
+
+  /api/v1/partner/booking_offers/{id}/complete:
+    post:
+      tags: [Partner - Offers]
+      operationId: partnerCompleteJob
+      summary: Complete the job
+      description: |
+        **No request body.** Moves your `in_progress` booking to `completed` and marks you free for new offers.
+      security:
+        - partnerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/OfferId'
+      responses:
+        '200':
+          description: Job completed. The booking is returned with status `completed`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: The offer was not accepted, or the booking is not `in_progress`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Failure'
+              example:
+                status: failure
+                data: null
+                errors: Booking is not in in progress status, so cannot make it in_progress
+                message: App error
+
+  # ---------------------------------------------------------------------------
+  # Health
+  # ---------------------------------------------------------------------------
+  /up:
+    get:
+      tags: [Health]
+      operationId: healthCheck
+      summary: Health check
+      description: Returns 200 if the app booted without errors. No authentication.
+      responses:
+        '200':
+          description: The app is up (an HTML page with a green background)
+          content:
+            text/html:
+              schema:
+                type: string
+
+components:
+  securitySchemes:
+    customerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Token from **Customer login / signup**. Paste the token only (no `Bearer ` prefix).
+    partnerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Token from **Partner login / signup**. Paste the token only (no `Bearer ` prefix).
+    adminAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Token from **Admin login**. Paste the token only (no `Bearer ` prefix).
+
+  parameters:
+    BookingId:
+      name: id
+      in: path
+      required: true
+      description: Booking id
+      schema:
+        type: integer
+      example: 1
+    OfferId:
+      name: id
+      in: path
+      required: true
+      description: Booking offer id (see **List my offers**)
+      schema:
+        type: integer
+      example: 1
+
+  responses:
+    Unauthorized:
+      description: No token, malformed header, invalid or expired token, or the user no longer exists.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Failure'
+          examples:
+            missing:
+              summary: No token
+              value:
+                status: failure
+                data: null
+                errors: Missing or malformed Authorization header
+                message: App error
+            expired:
+              summary: Expired token
+              value:
+                status: failure
+                data: null
+                errors: Token has expired
+                message: App error
+    Forbidden:
+      description: Logged in, but this endpoint is for a different kind of account.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Failure'
+          example:
+            status: failure
+            data: null
+            errors: This endpoint is only available to customer accounts
+            message: App error
+    NotFound:
+      description: The record does not exist, or it belongs to someone else.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Failure'
+          example:
+            status: failure
+            data: null
+            errors: Couldn't find Booking with 'id'=999
+            message: Not found
+    InvalidCredentials:
+      description: Wrong email or password, or the account is not of this role. The message is always the same.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Failure'
+          example:
+            status: failure
+            data: null
+            errors: Invalid email or password
+            message: App error
+    SignupInvalid:
+      description: Validation failed (name missing, bad email, email already taken, password shorter than 8, confirmation mismatch, bad location).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Failure'
+          examples:
+            shortPassword:
+              value:
+                status: failure
+                data: null
+                errors:
+                  - Password is too short (minimum is 8 characters)
+                message: Invalid request
+            emailTaken:
+              value:
+                status: failure
+                data: null
+                errors:
+                  - Email has already been taken
+                message: Invalid request
+
+  schemas:
+    # ---- envelopes -----------------------------------------------------------
+    Failure:
+      type: object
+      required: [status, data, errors, message]
+      properties:
+        status:
+          type: string
+          enum: [failure]
+        data:
+          type: object
+          nullable: true
+        errors:
+          description: A single message, or a list of validation messages.
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: string
+        message:
+          type: string
+
+    Envelope:
+      type: object
+      required: [status, data, errors, message]
+      properties:
+        status:
+          type: string
+          enum: [success]
+        errors:
+          type: string
+          nullable: true
+        message:
+          type: string
+
+    # ---- requests ------------------------------------------------------------
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          format: password
+
+    CustomerSignupRequest:
+      type: object
+      required: [name, email, password]
+      properties:
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+          description: Unique, case-insensitive.
+        password:
+          type: string
+          format: password
+          minLength: 8
+        password_confirmation:
+          type: string
+          format: password
+          description: Optional. If sent, it must match `password`.
+
+    PartnerSignupRequest:
+      type: object
+      required: [name, email, password, current_lat, current_long]
+      properties:
+        name:
+          type: string
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          format: password
+          minLength: 8
+        password_confirmation:
+          type: string
+          format: password
+        current_lat:
+          type: number
+          minimum: -90
+          maximum: 90
+          description: Starting latitude (Hyderabad is about 17.4).
+        current_long:
+          type: number
+          minimum: -180
+          maximum: 180
+          description: Starting longitude (Hyderabad is about 78.4).
+
+    CreateBookingRequest:
+      type: object
+      required: [booking]
+      properties:
+        booking:
+          type: object
+          required: [service_category_id, address_id, scheduled_at, duration_mins]
+          properties:
+            service_category_id:
+              type: integer
+              description: 1 cook, 2 maid, 3 electrician, 4 plumber, 5 painter (freshly seeded database).
+            address_id:
+              type: integer
+              description: One of your own addresses.
+            scheduled_at:
+              type: string
+              format: date-time
+              description: When the service should happen (ISO 8601).
+            duration_mins:
+              type: integer
+              minimum: 1
+            description:
+              type: string
+              nullable: true
+            preferred_partner_id:
+              type: integer
+              nullable: true
+              description: >-
+                Optional. A professional who already completed a booking for you ("book again"). The offer goes only to
+                this partner and expires after 30 minutes.
+
+    PreferredPartnerDecisionRequest:
+      type: object
+      required: [decision]
+      properties:
+        decision:
+          type: string
+          enum: [other_partner, cancel]
+          description: "`other_partner` = continue with the normal flow (admin assigns someone else). `cancel` = cancel the booking."
+
+    SearchDecisionRequest:
+      type: object
+      required: [decision]
+      properties:
+        decision:
+          type: string
+          enum: [wait, cancel]
+        wait_minutes:
+          type: integer
+          minimum: 10
+          maximum: 120
+          description: Required when `decision` is `wait`. How long the one-time 50 km search runs.
+
+    ManualAssignRequest:
+      type: object
+      required: [partner_ids]
+      properties:
+        partner_ids:
+          type: array
+          minItems: 1
+          items:
+            type: integer
+
+    # ---- data objects --------------------------------------------------------
+    SessionUser:
+      type: object
+      required: [id, name, email, role]
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        email:
+          type: string
+        role:
+          type: string
+          enum: [customer, partner, admin]
+
+    CustomerSession:
+      type: object
+      required: [token, token_type, user, customer_id]
+      properties:
+        token:
+          type: string
+          description: JWT, valid for 24 hours.
+        token_type:
+          type: string
+          enum: [Bearer]
+        user:
+          $ref: '#/components/schemas/SessionUser'
+        customer_id:
+          type: integer
+
+    PartnerSession:
+      type: object
+      required: [token, token_type, user, partner_id]
+      properties:
+        token:
+          type: string
+        token_type:
+          type: string
+          enum: [Bearer]
+        user:
+          $ref: '#/components/schemas/SessionUser'
+        partner_id:
+          type: integer
+
+    AdminSession:
+      type: object
+      required: [token, token_type, user, admin_id]
+      properties:
+        token:
+          type: string
+        token_type:
+          type: string
+          enum: [Bearer]
+        user:
+          $ref: '#/components/schemas/SessionUser'
+        admin_id:
+          type: integer
+
+    Address:
+      type: object
+      properties:
+        address_line:
+          type: string
+        door_no:
+          type: string
+        street:
+          type: string
+        city:
+          type: string
+        state:
+          type: string
+        country:
+          type: string
+          nullable: true
+
+    Booking:
+      type: object
+      required: [id, status, service, customer_name, address, partner, scheduled_at, duration_mins, description]
+      properties:
+        id:
+          type: integer
+        status:
+          type: string
+          enum:
+            - pending_admin_review
+            - searching_partner
+            - awaiting_customer_decision
+            - awaiting_partner_response
+            - confirmed
+            - in_progress
+            - completed
+            - expired
+            - cancelled
+            - preferred_partner_unavailable
+            - partner_not_available
+        service:
+          type: string
+          enum: [cook, maid, electrician, plumber, painter]
+        customer_name:
+          type: string
+        address:
+          $ref: '#/components/schemas/Address'
+        partner:
+          type: object
+          nullable: true
+          description: The assigned partner. `null` until a partner accepts.
+          properties:
+            id:
+              type: integer
+            partner_name:
+              type: string
+            partner_current_lat:
+              type: string
+              description: Decimal, returned as a string.
+            partner_current_long:
+              type: string
+        preferred_partner:
+          type: object
+          nullable: true
+          description: The professional the customer asked for ("book again"). `null` for a normal booking. Stays filled even if someone else ends up doing the job.
+          properties:
+            id:
+              type: integer
+            partner_name:
+              type: string
+        scheduled_at:
+          type: string
+          format: date-time
+        duration_mins:
+          type: integer
+        description:
+          type: string
+          nullable: true
+
+    BookingOffer:
+      type: object
+      required: [id, booking_id, partner, response, assigned_by, source, offered_at, expires_at, search_radius_km, responded_at, booking]
+      properties:
+        id:
+          type: integer
+        booking_id:
+          type: integer
+        partner:
+          type: object
+          properties:
+            id:
+              type: integer
+            partner_name:
+              type: string
+            current_lat:
+              type: string
+            current_long:
+              type: string
+        response:
+          type: string
+          nullable: true
+          enum: [pending, accepted, rejected, expired, closed]
+        assigned_by:
+          type: string
+          nullable: true
+          description: Admin who made the offer. `null` for automatic search rounds 2 and 3.
+        source:
+          type: string
+          nullable: true
+          enum: [manual, broadcast, preferred]
+        offered_at:
+          type: string
+          format: date-time
+          nullable: true
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: The offer can no longer be accepted after this time.
+        search_radius_km:
+          type: integer
+          nullable: true
+          description: Only set for broadcast offers (10, 20 or 50).
+        responded_at:
+          type: string
+          format: date-time
+          nullable: true
+        booking:
+          type: object
+          description: |
+            What the partner needs to decide. `customer_name` and `address` are only present once this partner has accepted.
+          required: [id, status, service, scheduled_at, duration_mins, description, city]
+          properties:
+            id:
+              type: integer
+            status:
+              type: string
+            service:
+              type: string
+            scheduled_at:
+              type: string
+              format: date-time
+            duration_mins:
+              type: integer
+            description:
+              type: string
+              nullable: true
+            city:
+              type: string
+            customer_name:
+              type: string
+            address:
+              $ref: '#/components/schemas/Address'
+
+    # ---- success responses (envelope + data) ----------------------------------
+    CustomerSessionResponse:
+      allOf:
+        - $ref: '#/components/schemas/Envelope'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/CustomerSession'
+    PartnerSessionResponse:
+      allOf:
+        - $ref: '#/components/schemas/Envelope'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/PartnerSession'
+    AdminSessionResponse:
+      allOf:
+        - $ref: '#/components/schemas/Envelope'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/AdminSession'
+    BookingResponse:
+      allOf:
+        - $ref: '#/components/schemas/Envelope'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/Booking'
+    BookingListResponse:
+      allOf:
+        - $ref: '#/components/schemas/Envelope'
+        - type: object
+          properties:
+            data:
+              type: array
+              items:
+                $ref: '#/components/schemas/Booking'
+    BookingOfferResponse:
+      allOf:
+        - $ref: '#/components/schemas/Envelope'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/BookingOffer'
+    BookingOfferListResponse:
+      allOf:
+        - $ref: '#/components/schemas/Envelope'
+        - type: object
+          properties:
+            data:
+              type: array
+              items:
+                $ref: '#/components/schemas/BookingOffer'

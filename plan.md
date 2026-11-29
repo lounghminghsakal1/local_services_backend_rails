@@ -242,6 +242,20 @@ If a round has no eligible provider, it is skipped immediately instead
 of waiting for its timer. If even the first broadcast finds nobody, the
 admin sees an error and the booking stays in admin review.
 
+### 4.2.2 Book the same professional again
+
+A customer can re-book a professional who already **completed** a booking for them
+(`GET /customer/previous_partners`, then `POST /customer/bookings` with `preferred_partner_id`).
+
+| Step | What happens | Status |
+|---|---|---|
+| Create | Skips admin review. One offer goes only to that partner, expiring in **30 min** | `awaiting_partner_response` |
+| Partner accepts | Normal confirmation | `confirmed` |
+| Partner rejects / ignores for 30 min | Customer is told the professional is not available | `preferred_partner_unavailable` |
+| Customer chooses **other partner** | Normal flow: admin assigns / broadcasts (the partner who said no is never offered it again by a broadcast) | `pending_admin_review` |
+| Customer chooses **cancel** | Booking ends | `cancelled` |
+| Customer does not answer in 30 min | Booking ends | `expired` |
+
 ### 4.3 Customer decision screen
 
 Suggested copy:

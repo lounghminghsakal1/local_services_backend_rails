@@ -40,6 +40,8 @@ info:
     electrician, plumber, painter, Leo = partner 1, Ravi = partner 2). After a `db:reset` they are the same; otherwise read
     the real ids from the API responses.
 
+    **Setup calls:** `GET /api/v1/service_categories` (public) and `/api/v1/customer/addresses` give the ids a booking needs; a partner uses `/api/v1/partner/services` and `/api/v1/partner/location`; an admin picks partners with `GET /api/v1/admin/partners`.
+
     **Timers** (search rounds 10 + 10 minutes, customer decision window 30 minutes) can be shortened for testing by starting
     the server and Sidekiq with `SEARCH_ROUND_MINUTES=1`.
 
@@ -72,8 +74,16 @@ tags:
     description: Admins can only log in. There is no admin signup; admins are created in the seeds or the Rails console.
   - name: Customer - Bookings
     description: A customer's own bookings. The customer is taken from the token; never send a customer id.
+  - name: Common
+    description: Public data, no token needed.
+  - name: Customer - Addresses
+    description: The customer's own addresses. A booking is made for one of them.
   - name: Admin - Bookings
     description: Admin review and assignment of bookings.
+  - name: Admin - Partners
+    description: Partner list for the admin, used to choose partners for manual assignment.
+  - name: Partner - Profile
+    description: The partner's own profile, services, live location and availability. A partner only gets offers for services listed here.
   - name: Partner - Offers
     description: A partner's own booking offers. The partner is taken from the token; never send a partner id.
   - name: Health
@@ -297,7 +307,8 @@ paths:
       description: |
         Creates a booking for the logged-in customer with status `pending_admin_review`.
         The `address_id` must be one of **your own** addresses (someone else's address gives 404).
-        There is no address API yet; the seeded customers each have one default address.
+        Manage addresses with `/api/v1/customer/addresses`; the seeded customers each have one default address.
+        List the service categories with `GET /api/v1/service_categories`.
         Valid `service_category_id` values: 1 cook, 2 maid, 3 electrician, 4 plumber, 5 painter (in a freshly seeded database).
 
         **Book the same professional again:** add `preferred_partner_id` (get the ids from
@@ -670,6 +681,551 @@ paths:
                 errors: 'Booking is not waiting for this decision (status: awaiting_partner_response)'
                 message: App error
 
+  /api/v1/service_categories:
+    get:
+      tags: [Common]
+      operationId: listServiceCategories
+      summary: Service categories
+      description: Public (no token). Use `id` as `service_category_id` when creating a booking or adding a partner service.
+      responses:
+        '200':
+          description: All categories
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServiceCategoryListResponse'
+              example:
+                status: success
+                data:
+                  - { id: 4, name: plumber, description: Plumbing and pipe repair, min_price: '299.0' }
+                errors: null
+                message: Service categories fetched successfully
+
+  /api/v1/customer/addresses:
+    get:
+      tags: [Customer - Addresses]
+      operationId: customerListAddresses
+      summary: My addresses
+      description: The default address comes first.
+      security:
+        - customerAuth: []
+      responses:
+        '200':
+          description: The list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AddressListResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [Customer - Addresses]
+      operationId: customerCreateAddress
+      summary: Add an address
+      description: |
+        The first address becomes the default automatically. Sending `is_default: true` makes this one the default and
+        un-defaults the others. `latitude` / `longitude` are required (use the map pin or geocoding on the client).
+        `country` defaults to India.
+      security:
+        - customerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddressRequest'
+            example:
+              address:
+                    address_line: Office, Madhapur
+                    door_no: '7'
+                    street: Cyber Towers Road
+                    city: Hyderabad
+                    state: Telangana
+                    country: India
+                    latitude: 17.4486
+                    longitude: 78.3908
+                    is_default: false
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AddressResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          description: 'Validation failed (blank field, latitude outside -90..90, longitude outside -180..180) or the `address` wrapper is missing (`message: Missing params`).'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Failure'
+              example:
+                status: failure
+                data: null
+                errors: [Street can't be blank, Latitude must be less than or equal to 90]
+                message: Invalid request
+
+  /api/v1/customer/addresses/{id}:
+    patch:
+      tags: [Customer - Addresses]
+      operationId: customerUpdateAddress
+      summary: Edit an address
+      description: Send only the fields to change. The default address cannot be un-defaulted; make another address the default instead.
+      security:
+        - customerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddressRequest'
+            example:
+              address:
+                door_no: '8'
+                is_default: true
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AddressResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: Validation failed, or tried to un-default the default address.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Failure'
+              example:
+                status: failure
+                data: null
+                errors: Choose another address as the default instead of un-setting this one
+                message: App error
+
+    delete:
+      tags: [Customer - Addresses]
+      operationId: customerDeleteAddress
+      summary: Delete an address
+      description: An address used by any booking cannot be deleted. If the default is deleted, the newest remaining address becomes the default.
+      security:
+        - customerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NullDataResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: The address is used by a booking.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Failure'
+              example:
+                status: failure
+                data: null
+                errors: This address is used by a booking and cannot be deleted
+                message: App error
+
+  /api/v1/customer/bookings/{id}/cancel:
+    post:
+      tags: [Customer - Bookings]
+      operationId: customerCancelBooking
+      summary: Cancel a booking
+      description: |
+        Allowed **before a professional is confirmed**: statuses `pending_admin_review`, `searching_partner`,
+        `awaiting_partner_response`, `awaiting_customer_decision`, `preferred_partner_unavailable`. Open offers are closed and
+        running searches stopped, so nobody can accept it afterwards. Once confirmed or in progress it cannot be cancelled here (422).
+      security:
+        - customerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/BookingId'
+      responses:
+        '200':
+          description: 'Cancelled. The booking is returned with `status: cancelled`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BookingResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: The booking can no longer be cancelled.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Failure'
+              example:
+                status: failure
+                data: null
+                errors: A booking cannot be cancelled when it is confirmed
+                message: App error
+
+  /api/v1/admin/partners:
+    get:
+      tags: [Admin - Partners]
+      operationId: adminListPartners
+      summary: List partners
+      description: |
+        For picking partners in **Manual assign**. Filters: `service_category_id` (partners offering that active service; use the
+        booking's `service_category_id`), `status` (`active`/`inactive`), `available=true` (active and not busy with another booking,
+        exactly who a manual assignment accepts).
+      security:
+        - adminAuth: []
+      parameters:
+        - name: service_category_id
+          in: query
+          required: false
+          schema:
+            type: integer
+          example: 4
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [active, inactive]
+        - name: available
+          in: query
+          required: false
+          schema:
+            type: boolean
+          example: true
+      responses:
+        '200':
+          description: The list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerListResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          description: "`status` is not active or inactive."
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Failure'
+
+  /api/v1/admin/partners/{id}:
+    get:
+      tags: [Admin - Partners]
+      operationId: adminGetPartner
+      summary: One partner
+      security:
+        - adminAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: The partner
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerProfileResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/v1/partner/profile:
+    get:
+      tags: [Partner - Profile]
+      operationId: partnerProfile
+      summary: My profile
+      description: Includes `status`, `is_currently_working`, `available_now`, the last known location and my services.
+      security:
+        - partnerAuth: []
+      responses:
+        '200':
+          description: The profile
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerProfileResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /api/v1/partner/location:
+    patch:
+      tags: [Partner - Profile]
+      operationId: partnerUpdateLocation
+      summary: Update my live location
+      description: |
+        Send the device location when the app opens and every few minutes while the partner is online. Search uses the live
+        location only while it is **fresher than 3 hours**; after that the residential address is used (a partner without one is skipped).
+      security:
+        - partnerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_lat, current_long]
+              properties:
+                current_lat:
+                  type: number
+                  minimum: -90
+                  maximum: 90
+                current_long:
+                  type: number
+                  minimum: -180
+                  maximum: 180
+            example:
+              current_lat: 17.4135
+              current_long: 78.4495
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerProfileResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          description: 'Out-of-range value, or a field is missing (`message: Missing params`).'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Failure'
+              example:
+                status: failure
+                data: null
+                errors: [Current lat must be less than or equal to 90]
+                message: Invalid request
+
+  /api/v1/partner/availability:
+    patch:
+      tags: [Partner - Profile]
+      operationId: partnerUpdateAvailability
+      summary: Go online / offline
+      description: "`inactive` partners receive no new offers. Existing accepted jobs are not affected."
+      security:
+        - partnerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [active, inactive]
+            example:
+              status: inactive
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerProfileResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          description: "`status` is not active or inactive."
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Failure'
+
+  /api/v1/partner/services:
+    get:
+      tags: [Partner - Profile]
+      operationId: partnerListServices
+      summary: My services
+      security:
+        - partnerAuth: []
+      responses:
+        '200':
+          description: The list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerServiceListResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [Partner - Profile]
+      operationId: partnerAddService
+      summary: Offer a service
+      description: A partner only receives offers (and can only accept) for services listed here and switched on (`is_active`). Each category can be added once.
+      security:
+        - partnerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [service]
+              properties:
+                service:
+                  type: object
+                  required: [service_category_id]
+                  properties:
+                    service_category_id:
+                      type: integer
+                    experience:
+                      type: string
+                      maxLength: 100
+                    is_active:
+                      type: boolean
+                      default: true
+            example:
+              service:
+                service_category_id: 4
+                experience: 4 years
+      responses:
+        '201':
+          description: Added
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerServiceResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          description: Already added, or the `service` wrapper is missing.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Failure'
+              example:
+                status: failure
+                data: null
+                errors: [Service category is already in your services]
+                message: Invalid request
+
+  /api/v1/partner/services/{id}:
+    patch:
+      tags: [Partner - Profile]
+      operationId: partnerUpdateService
+      summary: Edit or switch a service on / off
+      security:
+        - partnerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [service]
+              properties:
+                service:
+                  type: object
+                  properties:
+                    experience:
+                      type: string
+                      maxLength: 100
+                    is_active:
+                      type: boolean
+            example:
+              service:
+                is_active: false
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PartnerServiceResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [Partner - Profile]
+      operationId: partnerRemoveService
+      summary: Stop offering a service
+      security:
+        - partnerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Removed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NullDataResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
   # ---------------------------------------------------------------------------
   # Admin bookings
   # ---------------------------------------------------------------------------
@@ -677,10 +1233,20 @@ paths:
     get:
       tags: [Admin - Bookings]
       operationId: adminListBookings
-      summary: Bookings waiting for admin review
-      description: Lists bookings with status `pending_admin_review`, soonest `scheduled_at` first.
+      summary: Bookings (default - waiting for admin review)
+      description: |
+        Without a parameter: bookings with status `pending_admin_review`, soonest `scheduled_at` first.
+        `?status=<one status>` lists that status; `?status=all` lists every booking.
       security:
         - adminAuth: []
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [all, pending_admin_review, searching_partner, awaiting_customer_decision, awaiting_partner_response, preferred_partner_unavailable, confirmed, in_progress, completed, expired, cancelled, partner_not_available]
+            default: pending_admin_review
       responses:
         '200':
           description: Pending bookings
@@ -692,6 +1258,12 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '422':
+          description: "`status` is not `all` or a valid booking status."
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Failure'
 
   /api/v1/admin/bookings/{id}:
     get:
@@ -1485,6 +2057,10 @@ components:
         service:
           type: string
           enum: [cook, maid, electrician, plumber, painter]
+        service_category_id:
+          type: integer
+        address_id:
+          type: integer
         customer_name:
           type: string
         address:
@@ -1520,6 +2096,16 @@ components:
         description:
           type: string
           nullable: true
+        decision_deadline_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Only while the status is `awaiting_customer_decision` or `preferred_partner_unavailable`. The moment the customer's time to answer runs out; otherwise `null`.
+        extended_search_deadline_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Only while the customer's one-time extended (50 km) search runs (status `searching_partner` after the customer chose `wait`). When it ends; otherwise `null`.
 
     BookingOffer:
       type: object
@@ -1618,6 +2204,183 @@ components:
           properties:
             data:
               $ref: '#/components/schemas/AdminSession'
+    AddressRequest:
+      type: object
+      required: [address]
+      properties:
+        address:
+          type: object
+          description: "On create, all of address_line, door_no, street, city, state, latitude, longitude are required."
+          properties:
+            address_line:
+              type: string
+            door_no:
+              type: string
+            street:
+              type: string
+            city:
+              type: string
+            state:
+              type: string
+            country:
+              type: string
+              default: India
+            latitude:
+              type: number
+              minimum: -90
+              maximum: 90
+            longitude:
+              type: number
+              minimum: -180
+              maximum: 180
+            is_default:
+              type: boolean
+
+    AddressItem:
+      type: object
+      properties:
+        id:
+          type: integer
+        address_line:
+          type: string
+        door_no:
+          type: string
+        street:
+          type: string
+        city:
+          type: string
+        state:
+          type: string
+        country:
+          type: string
+        latitude:
+          type: string
+          description: Decimal, returned as a string.
+        longitude:
+          type: string
+        is_default:
+          type: boolean
+
+    PartnerServiceItem:
+      type: object
+      properties:
+        id:
+          type: integer
+        service_category_id:
+          type: integer
+        service:
+          type: string
+        experience:
+          type: string
+          nullable: true
+        is_active:
+          type: boolean
+
+    PartnerProfile:
+      type: object
+      properties:
+        id:
+          type: integer
+        partner_name:
+          type: string
+        email:
+          type: string
+        status:
+          type: string
+          enum: [active, inactive]
+        is_currently_working:
+          type: boolean
+        available_now:
+          type: boolean
+          description: Active and not busy with another booking.
+        current_lat:
+          type: string
+        current_long:
+          type: string
+        location_updated_at:
+          type: string
+          format: date-time
+          nullable: true
+        services:
+          type: array
+          items:
+            $ref: '#/components/schemas/PartnerServiceItem'
+
+    NullDataResponse:
+      allOf:
+        - $ref: '#/components/schemas/Envelope'
+        - type: object
+          properties:
+            data:
+              nullable: true
+    ServiceCategoryListResponse:
+      allOf:
+        - $ref: '#/components/schemas/Envelope'
+        - type: object
+          properties:
+            data:
+              type: array
+              items:
+                type: object
+                properties:
+                  id:
+                    type: integer
+                  name:
+                    type: string
+                  description:
+                    type: string
+                    nullable: true
+                  min_price:
+                    type: string
+    AddressResponse:
+      allOf:
+        - $ref: '#/components/schemas/Envelope'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/AddressItem'
+    AddressListResponse:
+      allOf:
+        - $ref: '#/components/schemas/Envelope'
+        - type: object
+          properties:
+            data:
+              type: array
+              items:
+                $ref: '#/components/schemas/AddressItem'
+    PartnerProfileResponse:
+      allOf:
+        - $ref: '#/components/schemas/Envelope'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/PartnerProfile'
+    PartnerListResponse:
+      allOf:
+        - $ref: '#/components/schemas/Envelope'
+        - type: object
+          properties:
+            data:
+              type: array
+              items:
+                $ref: '#/components/schemas/PartnerProfile'
+    PartnerServiceResponse:
+      allOf:
+        - $ref: '#/components/schemas/Envelope'
+        - type: object
+          properties:
+            data:
+              $ref: '#/components/schemas/PartnerServiceItem'
+    PartnerServiceListResponse:
+      allOf:
+        - $ref: '#/components/schemas/Envelope'
+        - type: object
+          properties:
+            data:
+              type: array
+              items:
+                $ref: '#/components/schemas/PartnerServiceItem'
+
     BookingResponse:
       allOf:
         - $ref: '#/components/schemas/Envelope'

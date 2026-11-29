@@ -26,6 +26,13 @@ class Api::V1::Customer::BookingsController < ApplicationController
     render_success(data: BookingSerializer.new(booking).as_json, message: "Booking fetched successfully")
   end
 
+  # Customer cancels before a professional is confirmed
+  def cancel
+    booking = current_customer.bookings.find(params[:id])
+    cancelled_booking = Bookings::CancelBookingService.new(booking: booking).call
+    render_success(data: BookingSerializer.new(cancelled_booking).as_json, message: "Booking cancelled successfully")
+  end
+
   # Customer's answer when no professional was found: { decision: "wait"|"cancel", wait_minutes }
   def search_decision
     booking = current_customer.bookings.find(params[:id])

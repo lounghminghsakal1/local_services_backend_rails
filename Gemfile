@@ -55,3 +55,5 @@ end
 gem "pg", "~> 1.7"
 
 gem "sidekiq", "~> 8.1"
+
+gem "rack-cors", "~> 3.0"

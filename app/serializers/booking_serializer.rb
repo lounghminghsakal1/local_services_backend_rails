@@ -8,6 +8,8 @@ class BookingSerializer
       id: @booking.id,
       status: @booking.status,
       service: @booking.service_category.category_name,
+      service_category_id: @booking.service_category_id,
+      address_id: @booking.address_id,
       customer_name: @booking.customer.user.name,
       address: {
         address_line: @booking.address.address_line,
@@ -21,11 +23,19 @@ class BookingSerializer
       preferred_partner: serialize_preferred_partner,
       scheduled_at: @booking.scheduled_at,
       duration_mins: @booking.duration_mins,
-      description: @booking.description
+      description: @booking.description,
+      # While the booking waits for the customer's answer: the moment the time to answer runs out (else null)
+      decision_deadline_at: waiting_for_customer? ? @booking.customer_search_deadline_at : nil,
+      # While the customer's one-time extended (50 km) search runs: when it ends (else null)
+      extended_search_deadline_at: @booking.searching_partner? ? @booking.extended_search_deadline_at : nil
     }
   end
 
   private
+
+  def waiting_for_customer?
+    @booking.awaiting_customer_decision? || @booking.preferred_partner_unavailable?
+  end
 
   # The professional the customer asked for ("book again"); nil for a normal booking
   def serialize_preferred_partner
